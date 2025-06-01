@@ -1,0 +1,555 @@
+/* 
+ * SSI program
+ * CSC 360, Summer 2025
+ *
+ * A simple shell interpreter (SSI) that supports the foreground 
+ * and background execution of programs and the ability to change directories.
+ */
+
+/* Libraries */
+
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <wait.h>
+#include <string.h>
+#include <ctype.h>
+#include <stdio.h>
+#include <readline/readline.h>
+#include <readline/history.h>
+#include <signal.h>
+
+/* Type Definitons and Structs */
+
+typedef typeof(void (int))  *sighandler_t;
+
+/* Background process node */
+struct bg_process{
+    pid_t pid;
+    char **command;
+    int command_len;
+    struct bg_process *next;
+};
+
+/* Background processes linked list */
+struct bg_processes {
+    struct bg_process *head;
+    struct bg_process *tail;
+    int size;
+};
+
+/* Constants */
+
+#define MAX_LINE_LEN 1024
+#define PROMPT_DECO_LEN 6
+
+#define FG_PROGRAM 0
+#define BG_PROGRAM 1
+#define BG_ARGUMENTS 2
+
+#define DIRECTORY 1
+
+#define NUM_IO 3
+#define STD_IN 0
+#define STD_OUT 1
+#define STD_ERR 2
+
+/* Helper Functions */
+
+/*
+* This method uses system calls to create a prompt with the format: "<username>@<hostname>: <directory> > ". 
+* @param Nothing.
+* @return char *: Pointer to the prompt.
+*/
+char *get_prompt() {
+    char cwd [MAX_LINE_LEN];
+    char *username;
+    char hostname [MAX_LINE_LEN];
+    char *prompt;
+    int prompt_size;
+
+    /* Gets current working directory absolute path. */
+    if (getcwd(cwd, MAX_LINE_LEN) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+    /* Gets username. */
+    if ((username = getlogin()) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+    /* Gets hostname. */
+    if (gethostname(hostname, MAX_LINE_LEN) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Dynamically allocated a char array for prompt based on the size of the indivdual components. */
+    prompt_size = strlen(username) + strlen(hostname) + strlen(cwd) + PROMPT_DECO_LEN;
+    if ((prompt = (char *)malloc((prompt_size + 1) * sizeof(char))) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Combines and formats the prompt components. */
+    if (snprintf(prompt, prompt_size + 1, "%s@%s: %s > ", username, hostname, cwd) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    return prompt;
+}
+
+/*
+* This method frees a dyanmically allocated array of dyanamically allocated char arrays. 
+* @param array: a dyanmically allocated array of dyanamically allocated char arrays.
+* @param size: size of the array.
+* @return Nothing.
+*/
+void free_string_array(char **array, int size) {
+    for (int i = 0; i <= size; i++) {
+        free(array[i]);
+    }
+    free(array);
+}
+
+/*
+* This method binds all standard IO to /dev/null to make a program functionally "disappear". 
+* @param saved_fds: an array to save original standard IO file descriptors.
+* @return Nothing.
+*/
+void hide_io(int saved_fds[NUM_IO]) {
+    int dev_null;
+
+    /* Opens /dev/null. */
+    if ((dev_null = open("/dev/null", O_CREAT|O_RDWR, S_IRUSR|S_IWUSR)) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Backups original standard IO file descriptors. */
+    if  ((saved_fds[STD_IN] = dup(STDIN_FILENO)) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if  ((saved_fds[STD_OUT] = dup(STDOUT_FILENO)) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if  ((saved_fds[STD_ERR] = dup(STDERR_FILENO)) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Binds standard IO to /dev/null. */
+    if  (dup2(dev_null, STDIN_FILENO) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if  (dup2(dev_null, STDOUT_FILENO) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if  (dup2(dev_null, STDERR_FILENO) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Close /dev/null file descriptor. */
+    if (close(dev_null) == -1) {
+        exit(EXIT_FAILURE);
+    }
+}
+
+/*
+* This method rebinds standard IO to their original file descriptors. 
+* @param saved_fds: an array of original standard IO file descriptors.
+* @return Nothing.
+*/
+void restore_io(int saved_fds[NUM_IO]) {
+    /* Rebind IO file descriptors. */
+    if  (dup2(saved_fds[STD_IN], STDIN_FILENO) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if  (dup2(saved_fds[STD_OUT], STDOUT_FILENO) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if  (dup2(saved_fds[STD_ERR], STDERR_FILENO) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Close the backup file descriptors.  */
+    if (close(saved_fds[STD_IN]) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if (close(saved_fds[STD_OUT]) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    if (close(saved_fds[STD_ERR]) == -1) {
+        exit(EXIT_FAILURE);
+    }
+  
+}
+
+/*
+* This method prints the program and arguments of a background process on a line. 
+* @param process: A background process.
+* @return Nothing.
+*/
+void show_bg_process(struct bg_process *process) {
+    printf("%d: %s ", process->pid, process->command[BG_PROGRAM]);
+    for (int arg_i = BG_ARGUMENTS; arg_i < process->command_len; arg_i++) {
+        printf("%s ", process->command[arg_i]);
+    }
+}
+
+/*
+* This method adds a background process to the back of a link list. 
+* @param bg_list: a linked list of background proccess.
+* @param bg_process: a background process to add.
+* @return Nothing.
+*/
+void add_back_bg_process(struct bg_processes *bg_list, struct bg_process *process) {
+    /* If the list is empty, makes the head and the tail point to the same process. */
+    if (bg_list->head == NULL) {
+        bg_list->head = process;
+        bg_list->tail = process;
+    /* Otherwise adds the process to the next of the tail and moves the tail to the process. */
+    } else {
+        bg_list->tail->next = process;
+        bg_list->tail = process;
+    }
+    bg_list->size ++;
+}
+
+/*
+* This method removes a background process from a linked list. 
+* @param bg_list: a linked list of background proccess.
+* @param current: a background process to remove.
+* @param prev: a process that comes before the process to remove (if any).
+* @return Nothing.
+*/
+void remove_bg_process(struct bg_processes* bg_list, struct bg_process **current, struct bg_process **prev) {
+    /* Frees the proccess' command buffer. */
+    free_string_array((*current)->command, (*current)->command_len);
+    
+    /* If the process to remove is at the head of lthe ist, move the head one element forward. */
+    if (*prev == NULL) {
+        bg_list->head = bg_list->head->next;
+        /* Free the process buffer as it's being removed now. */
+        free(*current);
+        *current = bg_list->head;
+        /* Additionally, if there was only one element in the list (and not it's empty), make the tail NULL as well. */
+        if (*current == NULL) {
+            bg_list->tail = bg_list->head;
+        }
+    /* Otherise, makes the previous process point to the next process directly. */
+    } else {
+        (*prev)->next = (*current)->next;
+        /* Free the process buffer as it's being removed now. */
+        free(*current);
+        *current = *prev;
+        /* Additionally, if the process that was removed was at the end of the list, move the tail one element backward. */
+        if ((*current)->next == NULL) {
+            bg_list->tail = *prev;
+        }
+        *current = (*current)->next;
+    }
+}
+
+/* Main Functions */
+
+/*
+* This method reads and stores a command the user inputs.
+* @param input: a line of user input.
+* @param command: array used to store the tokenized user command.
+* @return int: number of token read for the command including the program name and its arguments.
+*/
+int read_command(char *input, char ***command) {
+    char *token;
+    char **temp_command;
+    int num_tokens = 0;
+
+    /* Dynamically allocates an array to store a single token command at first. */
+    if ((*command = (char **)malloc(sizeof(char *))) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Tokenizes the user input by space. */
+    token = strtok(input, " ");
+    while (token != NULL) {
+        /* Dynamically allocates each token in the array */
+        if (((*command)[num_tokens] = (char *)malloc((strlen(token) + 1) * sizeof(char))) == NULL) {
+            /* Frees the array allocated so far if it fails. */
+            free_string_array(*command, num_tokens);
+            exit(EXIT_FAILURE);
+        }
+        strncpy((*command)[num_tokens], token, strlen(token) + 1);
+        num_tokens ++;
+        /* Reallocates the array to store one more token or a NULL terminator. */
+        /* Uses a temporary variable, so access to original array is not lost for freeing.*/
+        if ((temp_command = (char **)realloc(*command, (num_tokens + 1) * sizeof(char *))) == NULL) {
+            /* Frees the array allocated so far if it fails. */
+            free_string_array(*command, num_tokens);
+            exit(EXIT_FAILURE);
+        }
+        *command = temp_command;
+        token = strtok(NULL, " ");
+    }
+    /* NULL terminates once all command token are read. */
+    (*command)[num_tokens] = NULL;
+    
+    return num_tokens;
+}
+
+/*
+* This method is equivalent of the cd command in bash which allows the user to change directory. 
+* @param command: user command containing the new directory.
+* @param prompt: prompt that needs to be updated after directory change.
+* @return Nothing.
+*/
+void change_directory(char **command, char **prompt) {
+    char *directory;
+    int directory_len;
+    char *username;
+    int result;
+
+    /* Gets hostname */
+    if ((username = getlogin()) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* If no new directory is provided, the default is "~" which is user's home directory. */
+    if (command[DIRECTORY] == NULL) {   
+        /* Dynamically allocates the "~" directory in user's command array since it was not provided. */
+        if ((command[DIRECTORY] = (char *)malloc(sizeof(char) + 1)) == NULL) {
+            exit(EXIT_FAILURE);
+        }
+        command[DIRECTORY][0] = '~';
+        command[DIRECTORY][1] = '\0';
+    }
+
+    /* If the user new directory is "~" or starts at "~", it needs to be translated to a directory path that chdir system call can read. */
+    if (command[DIRECTORY][0] == '~') {
+        /* Uses the user's hostname and the remainder of the new directory to dynamically allocate a directory path. */
+        directory_len = strlen("/home/") + strlen(username) + strlen(command[DIRECTORY] + 1);
+        if ((directory = (char *)malloc((directory_len + 1) * sizeof(char))) == NULL) {
+            exit(EXIT_FAILURE);
+        }
+        if (snprintf(directory, directory_len + 1, "/home/%s%s", username, command[DIRECTORY] + 1) == -1) {
+            exit(EXIT_FAILURE);
+        }
+    /* Otherwise, the new directory path can be used as it is.*/
+    } else {
+        /* It's still dynamically allocated into a new buffer, so that a single system call of chdir can be used.*/
+        directory_len = strlen(command[DIRECTORY]);
+        if ((directory = (char *)malloc((directory_len + 1) * sizeof(char))) == NULL) {
+            exit(EXIT_FAILURE);
+        }
+        strncpy(directory, command[DIRECTORY], directory_len + 1);
+    }
+
+    /* Uses the system call to change the directory. */
+    if (chdir(directory) == -1) {
+        printf("%s: No such directory\n", command[DIRECTORY]);
+    /* Frees the prompt buffer and updates the prompt if directory change is succesfull.*/
+    } else {
+        free(*prompt);
+        *prompt = get_prompt();
+    }
+
+    /* Frees the directory buffer. */
+    free(directory);
+}
+
+/*
+* This method executes a given command in the forground. 
+* @param command: user's command to execute.
+* @return Nothing.
+*/
+void run_foreground_command(char **command) {
+    int pid;
+    int status;
+
+    /* Creates a child process. */
+    pid = fork();
+
+    /* Exits if child process creation fails. */
+    if (pid == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* If child process is created succesfully, */
+    if (pid == 0) {
+        /* Changes the signal handling to allow process termination by Ctrl-C.*/ 
+        if (signal(SIGINT, SIG_DFL) == SIG_ERR) {
+            exit(EXIT_FAILURE);
+        }
+        /* Executes the command and shows error message if it's not a valid program (and exits). */
+        if (execvp(command[FG_PROGRAM], command) == -1) {
+            printf("%s: No such file or directory\n", command[0]);
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    /* Waits until child process finishes before resuming. */
+    if (waitpid(pid, &status, 0) == -1) {
+        exit(EXIT_FAILURE);
+    }
+}
+
+/*
+* This method executes a given command in the background and adds it to the background processes list. 
+* @param command: user's command to execute.
+* @param command_len: number of tokens in the user's command.
+* @param bg_list: a list of running background procceses.
+* @return Nothing.
+*/
+void run_background_command(char **command, int command_len, struct bg_processes* bg_list) {
+    sighandler_t signal_handler; 
+    int pid;
+    int status;
+    int saved_fds [NUM_IO];
+    int num;
+    struct bg_process *current;
+
+    /* Makes the program functionally disappear by binding all standard IO to /dev/null. */
+    hide_io(saved_fds);
+
+    /* Creates a child process. */
+    pid = fork();
+
+    /* Exits if child process creation fails. */
+    if (pid == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* If child process is created succesfully, */
+    if (pid == 0) {
+        /* Creates a new session for the process to detach it from forground and 
+        avoid Ctrl-C termination for programs that modify their signal handling (e.g. ping). */
+        if (setsid() < 0) {
+            exit(EXIT_FAILURE);
+        }
+        /* Executes the command and exits if it's not a valid program. */
+        if (execvp(command[BG_PROGRAM], command + 1) == -1) {
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    /* Restores standard IO. */
+    restore_io(saved_fds);
+
+    /* Dynamically allocated a background process node. */
+    if ((current = (struct bg_process *)malloc(sizeof(struct bg_process))) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Assigns background proccess info to the node. */
+    current -> pid = pid;
+    current -> command = command;
+    current -> command_len = command_len;
+    current -> next = NULL;
+
+    /* Adds the process background node to the back of the list. */
+    add_back_bg_process(bg_list, current);
+}
+
+/*
+* This method finds, removes, and cleans buffers for termianted background processes..
+* @param bg_list: a list of running background procceses.
+* @return Nothing.
+*/
+void check_bg_processes(struct bg_processes* bg_list) {
+    int status;
+    int pid;
+    struct bg_process *prev = NULL;
+    struct bg_process *current = bg_list->head;
+
+    /* Goes through the background processes list. */
+    while (current != NULL) {
+        /* Checks if the child background process has ended without hanging.*/
+        /* If it there's an error it exists. */
+        if ((pid = waitpid(current->pid, &status, WNOHANG)) == -1) {
+            exit(EXIT_FAILURE);
+        /* If it has terminated succesfully then shows termination messages and removes it from the list.*/
+        } else if (pid > 0) {
+            show_bg_process(current);
+            printf("has terminated.\n");
+            bg_list->size --;
+            remove_bg_process(bg_list, &current, &prev);
+        /* Otherise, goes to the next background process. */
+        } else {
+            prev = current;
+            current = current -> next;
+        }
+        
+    }
+}
+
+/*
+* This method prints background processes currently in the background processes list.
+* @param bg_list: a list of running background procceses.
+* @return Nothing.
+*/
+void get_bg_processes(struct bg_processes *bg_list) {
+    struct bg_process *current = bg_list->head;
+    while (current != NULL) {
+        show_bg_process(current);
+        printf("\n");
+        current = current -> next;
+    }
+    printf("Total Background jobs:  %d\n", bg_list->size);
+}
+
+int main(int argc, char *argv[]) {
+    char *prompt;
+    char *input;
+    char **command;
+    int command_len;
+    struct bg_processes bg_list = {NULL, NULL, 0};
+    int user_terminated = 0; 
+
+    /* Esnures that Ctrl-C is ignored and doesn't terminate the shell interpreter. */
+    if (signal(SIGINT, SIG_IGN) == SIG_ERR) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Prompt */
+    prompt = get_prompt();
+  
+    do {
+        input = readline(prompt);
+        /* Makes sure the next prompt is on a new line after 
+        Ctrl-D which returns EOF and causes readline to fail. */
+        if (input == NULL) {
+            printf("\n");
+        }
+        /* Before any input processing, finds, removes, and cleans buffers for termianted background processes. */
+        check_bg_processes(&bg_list);
+        /* Only proceeses the input if it's non-empty and not NULL. */
+        if (input != NULL && strlen(input) > 0) {
+            /* Tokenizes the input by space */
+            command_len = read_command(input, &command);
+            /* Attempts to execute a built-in or external program if command is non-empty. */
+            if (command_len > 0) {
+                /* Exists the shell interpreter and frees command buffer. */
+                if (!strncmp(command[0], "exit", strlen(command[0]))) {
+                    user_terminated = 1;
+                    free_string_array(command, command_len);
+                /* Changes directory and frees command buffer. */
+                } else if (!strncmp(command[0], "cd", strlen(command[0]))) {
+                    change_directory(command, &prompt);
+                    free_string_array(command, command_len);
+                /* Executes an external program in background. */
+                } else if (!strncmp(command[0], "bg", strlen(command[0]))) {
+                    run_background_command(command, command_len, &bg_list);
+                /* Lists running background processes and frees command buffer. */
+                } else if (!strncmp(command[0], "bglist", strlen(command[0]))) {
+                    get_bg_processes(&bg_list);
+                    free_string_array(command, command_len);
+                /* Executes an external program in foreground and frees command buffer. */
+                } else {
+                    run_foreground_command(command);
+                    free_string_array(command, command_len);
+                }
+            }
+            /* Frees input buffer */
+            free(input);
+        }
+    /* Continues running the shell interpreter until user enters "exit". */
+    } while (!user_terminated);
+
+    /* Frres the prompt buffer. */
+    free(prompt);
+}
