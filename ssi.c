@@ -450,13 +450,14 @@ void run_background_command(char **command, int command_len, struct bg_processes
     int error_msg_len;
     int pfd[2];
 
-    /* Creates a pipe for communicating errors of child to parent process without waiting for exit. */
+    /* Creates a pipe for communicating errors of child to parent process. */
     if (pipe(pfd) < 0) {
         perror("create pipe");
         exit(EXIT_FAILURE);
     }
 
-    /* Sets it so that the write end of the pipe closes on execution */
+    /* Sets it so that the write end of the pipe closes on execution. */
+    /* So it blocks parent process until child starts execution or an error occurs. */
     if (fcntl(pfd[1], F_SETFD, FD_CLOEXEC) == -1) {
         perror("fcntl");
         exit(EXIT_FAILURE);
