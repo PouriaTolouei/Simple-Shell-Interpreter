@@ -78,7 +78,7 @@ char *get_prompt() {
         exit(EXIT_FAILURE);
     }
 
-    /* Dynamically allocated a char array for prompt based on the size of the indivdual components. */
+    /* Dynamically allocates a char array for prompt based on the size of the indivdual components. */
     prompt_size = strlen(username) + strlen(hostname) + strlen(cwd) + PROMPT_DECO_LEN;
     if ((prompt = (char *)malloc((prompt_size + 1) * sizeof(char))) == NULL) {
         exit(EXIT_FAILURE);
@@ -133,6 +133,80 @@ void hide_io() {
     if (close(dev_null) == -1) {
         exit(EXIT_FAILURE);
     }
+}
+
+
+/*
+* This method creates a child process and executes the program either in foreground or background.
+* @param command: user's command to execute.
+* @param exec_type: indicates program's execution type, 0 for forgeound and 1 for background.
+* @param pfd: pipe used for error message of background process, othwise NULL.
+* @return int: pid of the child process executing the command.
+*/
+int execute_command(char **command, int exec_type, int *pfd) {
+    int pid;
+    
+    /* Creates a child process. */
+    pid = fork();
+
+    /* Exits if child process creation fails. */
+    /* Also closes the pipe if it's a background process. */
+    if (pid == -1) {
+        if (exec_type == BG_PROGRAM) {
+            close(pfd[0]);
+            close(pfd[1]);
+        }
+        exit(EXIT_FAILURE);
+    }
+    /* If child process is created succesfully, */
+    if (pid == 0) {
+        /* Preperations for a background process. */
+        if (exec_type == BG_PROGRAM) {
+            /* Closes the read side of the pipe as it's not needed. */
+            if (close(pfd[0]) == -1) {
+                exit(EXIT_FAILURE);
+            }
+            /* Makes the background program functionally disappear by binding all standard IO to /dev/null. */
+            hide_io();
+
+            /* Creates a new session for the process to detach it from forground and 
+            avoid Ctrl-C termination for programs that modify their signal handling (e.g. ping). */
+            if (setsid() < 0) {
+                exit(EXIT_FAILURE);
+            }
+        /* Preperations for a foreground process. */
+        } else {
+            /* Enables Ctrl-C termination for the foreground process */
+            if (signal(SIGINT, SIG_DFL) == SIG_ERR) {
+                exit(EXIT_FAILURE);
+            }
+        }
+        /* Executes the command. If it's not a valid program, it exists and shows an error message. */
+        if (execvp(command[exec_type], command + exec_type) == -1) {
+            /* For a background process, error message is sent through pipe for immediate feedback. */
+            if (exec_type == BG_PROGRAM) {
+                char *exec_fail_msg;
+                int exec_fail_msg_len = strlen(": No such file or directory") + strlen(command[exec_type]);
+
+                /* Dynamically allocates error message */
+                if ((exec_fail_msg = (char *)malloc((exec_fail_msg_len + 1) * sizeof(char))) == NULL) {
+                    exit(EXIT_FAILURE);
+                }
+                if (snprintf(exec_fail_msg, exec_fail_msg_len + 1, "%s: No such file or directory", command[BG_PROGRAM]) == -1) {
+                    exit(EXIT_FAILURE);
+                }
+                /* Write the error message to the pipe. */
+                write(pfd[1], exec_fail_msg, exec_fail_msg_len);
+                free(exec_fail_msg);
+            /* For a foreground process, error message can be printed as parent wait for child to finish. */
+            } else {
+                printf("%s: No such file or directory\n", command[FG_PROGRAM]);
+            }
+            exit(EXIT_FAILURE);
+        }
+    }
+
+    return pid;
 }
 
 /*
@@ -315,26 +389,8 @@ void run_foreground_command(char **command) {
     int pid;
     int status;
 
-    /* Creates a child process. */
-    pid = fork();
-
-    /* Exits if child process creation fails. */
-    if (pid == -1) {
-        exit(EXIT_FAILURE);
-    }
-
-    /* If child process is created succesfully, */
-    if (pid == 0) {
-        /* Changes the signal handling to allow process termination by Ctrl-C.*/ 
-        if (signal(SIGINT, SIG_DFL) == SIG_ERR) {
-            exit(EXIT_FAILURE);
-        }
-        /* Executes the command and shows error message if it's not a valid program (and exits). */
-        if (execvp(command[FG_PROGRAM], command) == -1) {
-            printf("%s: No such file or directory\n", command[FG_PROGRAM]);
-            exit(EXIT_FAILURE);
-        }
-    }
+    /* Executes foreground program in a child process. */
+    pid = execute_command(command, FG_PROGRAM, NULL);
 
     /* Waits until child process finishes before resuming. */
     if (waitpid(pid, &status, 0) == -1) {
@@ -366,45 +422,8 @@ void run_background_command(char **command, int command_len, struct bg_processes
     /* Sets it so that the write end of the pipe closes on execution */
     fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
 
-    /* Creates a child process. */
-    pid = fork();
-
-    /* Exits and closes pipe if child process creation fails. */
-    if (pid == -1) {
-        close(pfd[0]);
-        close(pfd[1]);
-        exit(EXIT_FAILURE);
-    }
-
-    /* If child process is created succesfully, */
-    if (pid == 0) {
-        /* Closes the read side of the pipe as it's not needed. */
-        if (close(pfd[0]) == -1) {
-            exit(EXIT_FAILURE);
-        }
-        /* Makes the program functionally disappear by binding all standard IO to /dev/null. */
-        hide_io();
-
-        /* Creates a new session for the process to detach it from forground and 
-        avoid Ctrl-C termination for programs that modify their signal handling (e.g. ping). */
-        if (setsid() < 0) {
-            exit(EXIT_FAILURE);
-        }
-        /* Executes the command. If it's not a valid program, it exits and sends error message through pipe. */
-        if (execvp(command[BG_PROGRAM], command + 1) == -1) {
-            /* Dynamically allocates error message */
-            if ((exec_fail_msg = (char *)malloc((exec_fail_msg_len + 1) * sizeof(char))) == NULL) {
-                exit(EXIT_FAILURE);
-            }
-            if (snprintf(exec_fail_msg, exec_fail_msg_len + 1, "%s: No such file or directory", command[BG_PROGRAM]) == -1) {
-                exit(EXIT_FAILURE);
-            }
-            /* Write the error message to the pipe. */
-            write(pfd[1], exec_fail_msg, exec_fail_msg_len);
-            free(exec_fail_msg);
-            exit(EXIT_FAILURE);
-        }
-    }
+    /* Executes background program in a child process. */
+    pid = execute_command(command, BG_PROGRAM, pfd);
 
     /* Closes the write side of the pipe as it's not needed. */
     if (close(pfd[1]) == -1) {
@@ -428,7 +447,7 @@ void run_background_command(char **command, int command_len, struct bg_processes
         exit(EXIT_FAILURE);
     }
 
-    /* Dynamically allocated a background process node. */
+    /* Dynamically allocatedsa background process node. */
     if ((current = (struct bg_process *)malloc(sizeof(struct bg_process))) == NULL) {
         exit(EXIT_FAILURE);
     }
