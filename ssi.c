@@ -20,6 +20,7 @@
 #include <readline/readline.h>
 #include <readline/history.h>
 #include <signal.h>
+#include <errno.h>
 
 /* Type Definitons and Structs */
 
@@ -43,6 +44,7 @@ struct bg_processes {
 /* Constants */
 
 #define MAX_LINE_LEN 1024
+#define MAX_FIXED_ERR_HEADER_LEN 30
 #define PROMPT_DECO_LEN 6
 
 #define FG_PROGRAM 0
@@ -67,25 +69,30 @@ char *get_prompt() {
 
     /* Gets current working directory absolute path. */
     if (getcwd(cwd, MAX_LINE_LEN) == NULL) {
+        perror("prompt getcwd");
         exit(EXIT_FAILURE);
     }
     /* Gets username. */
     if ((username = getlogin()) == NULL) {
+        perror("prompt getlogin");
         exit(EXIT_FAILURE);
     }
     /* Gets hostname. */
     if (gethostname(hostname, MAX_LINE_LEN) == -1) {
+        perror("prompt gethostname");
         exit(EXIT_FAILURE);
     }
 
     /* Dynamically allocates a char array for prompt based on the size of the indivdual components. */
     prompt_size = strlen(username) + strlen(hostname) + strlen(cwd) + PROMPT_DECO_LEN;
     if ((prompt = (char *)malloc((prompt_size + 1) * sizeof(char))) == NULL) {
+        perror("prompt malloc");
         exit(EXIT_FAILURE);
     }
 
     /* Combines and formats the prompt components. */
     if (snprintf(prompt, prompt_size + 1, "%s@%s: %s > ", username, hostname, cwd) == -1) {
+        perror("prompt snprintf");
         exit(EXIT_FAILURE);
     }
 
@@ -106,35 +113,57 @@ void free_string_array(char **array, int size) {
 }
 
 /*
-* This method binds all standard IO to /dev/null to make a program functionally "disappear". 
-* @param Nothing.
+* This method writes an error message with a custom header to a pipe. 
+* @param header: Custom header for the error message.
+* @param pfd: pipe for transmitting error message from child to parent process.
 * @return Nothing.
 */
-void hide_io() {
+void write_error_to_pipe(char *header, int *pfd) {
+    int error_msg_len = strlen(header) + strlen(": ") + strlen(strerror(errno));
+    char error_msg[error_msg_len];
+
+    /* Builds the error message */
+    if (snprintf(error_msg, error_msg_len + 1, "%s: %s", header,strerror(errno)) == -1) {
+        exit(EXIT_FAILURE);
+    }
+    /* Write the error message to the pipe. */
+    write(pfd[1], error_msg, error_msg_len);
+}
+
+/*
+* This method binds all standard IO to /dev/null to make a program functionally "disappear". 
+* @param pfd: pipe for transmitting error message from child to parent process.
+* @return Nothing.
+*/
+void hide_io(int * pfd) {
     int dev_null;
 
     /* Opens /dev/null. */
     if ((dev_null = open("/dev/null", O_CREAT|O_RDWR, S_IRUSR|S_IWUSR)) == -1) {
+        write_error_to_pipe("dev/null open", pfd);
         exit(EXIT_FAILURE);
     }
 
     /* Binds standard IO to /dev/null. */
     if  (dup2(dev_null, STDIN_FILENO) == -1) {
+        write_error_to_pipe("STDIN_FILENO dup2", pfd);
         exit(EXIT_FAILURE);
     }
     if  (dup2(dev_null, STDOUT_FILENO) == -1) {
+        write_error_to_pipe("STDOUT_FILENO dup2", pfd);
         exit(EXIT_FAILURE);
     }
     if  (dup2(dev_null, STDERR_FILENO) == -1) {
+        write_error_to_pipe("STDERR_FILENO dup2", pfd);
         exit(EXIT_FAILURE);
     }
 
     /* Close /dev/null file descriptor. */
     if (close(dev_null) == -1) {
+        write_error_to_pipe("dev/null close", pfd);
         exit(EXIT_FAILURE);
     }
 }
-
 
 /*
 * This method creates a child process and executes the program either in foreground or background.
@@ -153,9 +182,14 @@ int execute_command(char **command, int exec_type, int *pfd) {
     /* Also closes the pipe if it's a background process. */
     if (pid == -1) {
         if (exec_type == BG_PROGRAM) {
-            close(pfd[0]);
-            close(pfd[1]);
+            if (close(pfd[0]) == -1) {
+                perror("child pipe read close");
+            }
+            if (close(pfd[1]) == -1) {
+                perror("child pipe write close");
+            }
         }
+        perror("fork");
         exit(EXIT_FAILURE);
     }
     /* If child process is created succesfully, */
@@ -164,20 +198,23 @@ int execute_command(char **command, int exec_type, int *pfd) {
         if (exec_type == BG_PROGRAM) {
             /* Closes the read side of the pipe as it's not needed. */
             if (close(pfd[0]) == -1) {
+                write_error_to_pipe("child pipe read close", pfd);
                 exit(EXIT_FAILURE);
             }
             /* Makes the background program functionally disappear by binding all standard IO to /dev/null. */
-            hide_io();
+            hide_io(pfd);
 
             /* Creates a new session for the process to detach it from forground and 
             avoid Ctrl-C termination for programs that modify their signal handling (e.g. ping). */
-            if (setsid() < 0) {
+            if (setsid() == -1) {
+                write_error_to_pipe("setsid", pfd);
                 exit(EXIT_FAILURE);
             }
         /* Preperations for a foreground process. */
         } else {
             /* Enables Ctrl-C termination for the foreground process */
             if (signal(SIGINT, SIG_DFL) == SIG_ERR) {
+                perror("child signal");
                 exit(EXIT_FAILURE);
             }
         }
@@ -185,22 +222,10 @@ int execute_command(char **command, int exec_type, int *pfd) {
         if (execvp(command[exec_type], command + exec_type) == -1) {
             /* For a background process, error message is sent through pipe for immediate feedback. */
             if (exec_type == BG_PROGRAM) {
-                char *exec_fail_msg;
-                int exec_fail_msg_len = strlen(": No such file or directory") + strlen(command[exec_type]);
-
-                /* Dynamically allocates error message */
-                if ((exec_fail_msg = (char *)malloc((exec_fail_msg_len + 1) * sizeof(char))) == NULL) {
-                    exit(EXIT_FAILURE);
-                }
-                if (snprintf(exec_fail_msg, exec_fail_msg_len + 1, "%s: No such file or directory", command[BG_PROGRAM]) == -1) {
-                    exit(EXIT_FAILURE);
-                }
-                /* Write the error message to the pipe. */
-                write(pfd[1], exec_fail_msg, exec_fail_msg_len);
-                free(exec_fail_msg);
+                write_error_to_pipe(command[exec_type], pfd);
             /* For a foreground process, error message can be printed as parent wait for child to finish. */
             } else {
-                printf("%s: No such file or directory\n", command[FG_PROGRAM]);
+                perror(command[exec_type]);
             }
             exit(EXIT_FAILURE);
         }
@@ -290,6 +315,7 @@ int read_command(char *input, char ***command) {
 
     /* Dynamically allocates an array to store a single token command at first. */
     if ((*command = (char **)malloc(sizeof(char *))) == NULL) {
+        perror("command malloc");
         exit(EXIT_FAILURE);
     }
 
@@ -300,6 +326,7 @@ int read_command(char *input, char ***command) {
         if (((*command)[num_tokens] = (char *)malloc((strlen(token) + 1) * sizeof(char))) == NULL) {
             /* Frees the array allocated so far if it fails. */
             free_string_array(*command, num_tokens);
+            perror("command[num_tokens] malloc");
             exit(EXIT_FAILURE);
         }
         strncpy((*command)[num_tokens], token, strlen(token) + 1);
@@ -309,6 +336,7 @@ int read_command(char *input, char ***command) {
         if ((temp_command = (char **)realloc(*command, (num_tokens + 1) * sizeof(char *))) == NULL) {
             /* Frees the array allocated so far if it fails. */
             free_string_array(*command, num_tokens);
+            perror("command realloc");
             exit(EXIT_FAILURE);
         }
         *command = temp_command;
@@ -334,6 +362,7 @@ void change_directory(char **command, char **prompt) {
 
     /* Gets hostname */
     if ((username = getlogin()) == NULL) {
+        perror("directory getlogin");
         exit(EXIT_FAILURE);
     }
 
@@ -341,6 +370,7 @@ void change_directory(char **command, char **prompt) {
     if (command[DIRECTORY] == NULL) {   
         /* Dynamically allocates the "~" directory in user's command array since it was not provided. */
         if ((command[DIRECTORY] = (char *)malloc(sizeof(char) + 1)) == NULL) {
+            perror("command[DIRECTORY] malloc");
             exit(EXIT_FAILURE);
         }
         command[DIRECTORY][0] = '~';
@@ -352,9 +382,11 @@ void change_directory(char **command, char **prompt) {
         /* Uses the user's hostname and the remainder of the new directory to dynamically allocate a directory path. */
         directory_len = strlen("/home/") + strlen(username) + strlen(command[DIRECTORY] + 1);
         if ((directory = (char *)malloc((directory_len + 1) * sizeof(char))) == NULL) {
+            perror("directory malloc");
             exit(EXIT_FAILURE);
         }
         if (snprintf(directory, directory_len + 1, "/home/%s%s", username, command[DIRECTORY] + 1) == -1) {
+            perror("directory snprintf");
             exit(EXIT_FAILURE);
         }
     /* Otherwise, the new directory path can be used as it is.*/
@@ -362,6 +394,7 @@ void change_directory(char **command, char **prompt) {
         /* It's still dynamically allocated into a new buffer, so that a single system call of chdir can be used.*/
         directory_len = strlen(command[DIRECTORY]);
         if ((directory = (char *)malloc((directory_len + 1) * sizeof(char))) == NULL) {
+            perror("directory malloc");
             exit(EXIT_FAILURE);
         }
         strncpy(directory, command[DIRECTORY], directory_len + 1);
@@ -369,7 +402,7 @@ void change_directory(char **command, char **prompt) {
 
     /* Uses the system call to change the directory. */
     if (chdir(directory) == -1) {
-        printf("%s: No such directory\n", command[DIRECTORY]);
+        perror(command[DIRECTORY]);
     /* Frees the prompt buffer and updates the prompt if directory change is succesfull.*/
     } else {
         free(*prompt);
@@ -394,6 +427,7 @@ void run_foreground_command(char **command) {
 
     /* Waits until child process finishes before resuming. */
     if (waitpid(pid, &status, 0) == -1) {
+        perror("foreground waitpid");
         exit(EXIT_FAILURE);
     }
 }
@@ -410,45 +444,52 @@ void run_background_command(char **command, int command_len, struct bg_processes
     int pid;
     int num;
     struct bg_process *current;
-    char *exec_fail_msg;
-    int exec_fail_msg_len = strlen(": No such file or directory") + strlen(command[BG_PROGRAM]);
+    /* The header of the error message can't be any longer than the longest fixed header + variable program name. */
+    int max_error_msg_len = MAX_FIXED_ERR_HEADER_LEN + strlen(command[BG_PROGRAM]);
+    char error_msg[max_error_msg_len];
+    int error_msg_len;
     int pfd[2];
 
     /* Creates a pipe for communicating errors of child to parent process without waiting for exit. */
     if (pipe(pfd) < 0) {
+        perror("create pipe");
         exit(EXIT_FAILURE);
     }
 
     /* Sets it so that the write end of the pipe closes on execution */
-    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    if (fcntl(pfd[1], F_SETFD, FD_CLOEXEC) == -1) {
+        perror("fcntl");
+        exit(EXIT_FAILURE);
+    }
 
     /* Executes background program in a child process. */
     pid = execute_command(command, BG_PROGRAM, pfd);
 
     /* Closes the write side of the pipe as it's not needed. */
     if (close(pfd[1]) == -1) {
+        perror("parent pipe write close");
         exit(EXIT_FAILURE);
     }
 
-    /* Dynamically allocates the error message to be read from child (if any). */
-    if ((exec_fail_msg = (char *)malloc((exec_fail_msg_len + 1) * sizeof(char))) == NULL) {
+    /* Reads and prints the error message from the child through the pipe if there is any. */
+    if ((error_msg_len = read(pfd[0], error_msg, max_error_msg_len)) == -1 ) {
+        perror("parent pipe read");
         exit(EXIT_FAILURE);
     }
-
-    /* Reads the error message from the child through the pipe if there is any. */
-    if (read(pfd[0], exec_fail_msg, exec_fail_msg_len) > 0 ) {
-        exec_fail_msg[exec_fail_msg_len] = '\0';
-        printf("%s\n", exec_fail_msg);
-    }
-    free(exec_fail_msg);
-
+    if (error_msg_len > 0) {
+        error_msg[error_msg_len] = '\0';
+        printf("%s\n", error_msg);
+    }   
+    
     /* Closes the read side of the pipe as reading the pipe is done. */
     if (close(pfd[0]) == -1) {
+        perror("parent pipe read close");
         exit(EXIT_FAILURE);
     }
 
-    /* Dynamically allocatedsa background process node. */
+    /* Dynamically allocates background process node. */
     if ((current = (struct bg_process *)malloc(sizeof(struct bg_process))) == NULL) {
+        perror("bg process node malloc");
         exit(EXIT_FAILURE);
     }
 
@@ -478,6 +519,7 @@ void check_bg_processes(struct bg_processes* bg_list) {
         /* Checks if the child background process has ended without hanging.*/
         /* If it there's an error it exists. */
         if ((pid = waitpid(current->pid, &status, WNOHANG)) == -1) {
+            perror("background waitpid");
             exit(EXIT_FAILURE);
         /* If it has terminated succesfully then shows termination messages and removes it from the list.*/
         } else if (pid > 0) {
@@ -489,8 +531,7 @@ void check_bg_processes(struct bg_processes* bg_list) {
         } else {
             prev = current;
             current = current -> next;
-        }
-        
+        } 
     }
 }
 
@@ -519,6 +560,7 @@ int main(int argc, char *argv[]) {
 
     /* Esnures that Ctrl-C is ignored and doesn't terminate the shell interpreter. */
     if (signal(SIGINT, SIG_IGN) == SIG_ERR) {
+        perror("parent signal");
         exit(EXIT_FAILURE);
     }
 
