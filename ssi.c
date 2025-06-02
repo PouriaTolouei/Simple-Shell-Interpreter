@@ -51,11 +51,6 @@ struct bg_processes {
 
 #define DIRECTORY 1
 
-#define NUM_IO 3
-#define STD_IN 0
-#define STD_OUT 1
-#define STD_ERR 2
-
 /* Helper Functions */
 
 /*
@@ -112,25 +107,14 @@ void free_string_array(char **array, int size) {
 
 /*
 * This method binds all standard IO to /dev/null to make a program functionally "disappear". 
-* @param saved_fds: an array to save original standard IO file descriptors.
+* @param Nothing.
 * @return Nothing.
 */
-void hide_io(int saved_fds[NUM_IO]) {
+void hide_io() {
     int dev_null;
 
     /* Opens /dev/null. */
     if ((dev_null = open("/dev/null", O_CREAT|O_RDWR, S_IRUSR|S_IWUSR)) == -1) {
-        exit(EXIT_FAILURE);
-    }
-
-    /* Backups original standard IO file descriptors. */
-    if  ((saved_fds[STD_IN] = dup(STDIN_FILENO)) == -1) {
-        exit(EXIT_FAILURE);
-    }
-    if  ((saved_fds[STD_OUT] = dup(STDOUT_FILENO)) == -1) {
-        exit(EXIT_FAILURE);
-    }
-    if  ((saved_fds[STD_ERR] = dup(STDERR_FILENO)) == -1) {
         exit(EXIT_FAILURE);
     }
 
@@ -149,36 +133,6 @@ void hide_io(int saved_fds[NUM_IO]) {
     if (close(dev_null) == -1) {
         exit(EXIT_FAILURE);
     }
-}
-
-/*
-* This method rebinds standard IO to their original file descriptors. 
-* @param saved_fds: an array of original standard IO file descriptors.
-* @return Nothing.
-*/
-void restore_io(int saved_fds[NUM_IO]) {
-    /* Rebind IO file descriptors. */
-    if  (dup2(saved_fds[STD_IN], STDIN_FILENO) == -1) {
-        exit(EXIT_FAILURE);
-    }
-    if  (dup2(saved_fds[STD_OUT], STDOUT_FILENO) == -1) {
-        exit(EXIT_FAILURE);
-    }
-    if  (dup2(saved_fds[STD_ERR], STDERR_FILENO) == -1) {
-        exit(EXIT_FAILURE);
-    }
-
-    /* Close the backup file descriptors.  */
-    if (close(saved_fds[STD_IN]) == -1) {
-        exit(EXIT_FAILURE);
-    }
-    if (close(saved_fds[STD_OUT]) == -1) {
-        exit(EXIT_FAILURE);
-    }
-    if (close(saved_fds[STD_ERR]) == -1) {
-        exit(EXIT_FAILURE);
-    }
-  
 }
 
 /*
@@ -377,7 +331,7 @@ void run_foreground_command(char **command) {
         }
         /* Executes the command and shows error message if it's not a valid program (and exits). */
         if (execvp(command[FG_PROGRAM], command) == -1) {
-            printf("%s: No such file or directory\n", command[0]);
+            printf("%s: No such file or directory\n", command[FG_PROGRAM]);
             exit(EXIT_FAILURE);
         }
     }
@@ -398,37 +352,81 @@ void run_foreground_command(char **command) {
 void run_background_command(char **command, int command_len, struct bg_processes* bg_list) {
     sighandler_t signal_handler; 
     int pid;
-    int status;
-    int saved_fds [NUM_IO];
     int num;
     struct bg_process *current;
+    char *exec_fail_msg;
+    int exec_fail_msg_len = strlen(": No such file or directory") + strlen(command[BG_PROGRAM]);
+    int pfd[2];
 
-    /* Makes the program functionally disappear by binding all standard IO to /dev/null. */
-    hide_io(saved_fds);
+    /* Creates a pipe for communicating errors of child to parent process without waiting for exit. */
+    if (pipe(pfd) < 0) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Sets it so that the write end of the pipe closes on execution */
+    fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
 
     /* Creates a child process. */
     pid = fork();
 
-    /* Exits if child process creation fails. */
+    /* Exits and closes pipe if child process creation fails. */
     if (pid == -1) {
+        close(pfd[0]);
+        close(pfd[1]);
         exit(EXIT_FAILURE);
     }
 
     /* If child process is created succesfully, */
     if (pid == 0) {
+        /* Closes the read side of the pipe as it's not needed. */
+        if (close(pfd[0]) == -1) {
+            exit(EXIT_FAILURE);
+        }
+        /* Makes the program functionally disappear by binding all standard IO to /dev/null. */
+        hide_io();
+
         /* Creates a new session for the process to detach it from forground and 
         avoid Ctrl-C termination for programs that modify their signal handling (e.g. ping). */
         if (setsid() < 0) {
             exit(EXIT_FAILURE);
         }
-        /* Executes the command and exits if it's not a valid program. */
+        /* Executes the command. If it's not a valid program, it exits and sends error message through pipe. */
         if (execvp(command[BG_PROGRAM], command + 1) == -1) {
+            /* Dynamically allocates error message */
+            if ((exec_fail_msg = (char *)malloc((exec_fail_msg_len + 1) * sizeof(char))) == NULL) {
+                exit(EXIT_FAILURE);
+            }
+            if (snprintf(exec_fail_msg, exec_fail_msg_len + 1, "%s: No such file or directory", command[BG_PROGRAM]) == -1) {
+                exit(EXIT_FAILURE);
+            }
+            /* Write the error message to the pipe. */
+            write(pfd[1], exec_fail_msg, exec_fail_msg_len);
+            free(exec_fail_msg);
             exit(EXIT_FAILURE);
         }
     }
 
-    /* Restores standard IO. */
-    restore_io(saved_fds);
+    /* Closes the write side of the pipe as it's not needed. */
+    if (close(pfd[1]) == -1) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Dynamically allocates the error message to be read from child (if any). */
+    if ((exec_fail_msg = (char *)malloc((exec_fail_msg_len + 1) * sizeof(char))) == NULL) {
+        exit(EXIT_FAILURE);
+    }
+
+    /* Reads the error message from the child through the pipe if there is any. */
+    if (read(pfd[0], exec_fail_msg, exec_fail_msg_len) > 0 ) {
+        exec_fail_msg[exec_fail_msg_len] = '\0';
+        printf("%s\n", exec_fail_msg);
+    }
+    free(exec_fail_msg);
+
+    /* Closes the read side of the pipe as reading the pipe is done. */
+    if (close(pfd[0]) == -1) {
+        exit(EXIT_FAILURE);
+    }
 
     /* Dynamically allocated a background process node. */
     if ((current = (struct bg_process *)malloc(sizeof(struct bg_process))) == NULL) {
