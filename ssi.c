@@ -300,6 +300,21 @@ void remove_bg_process(struct bg_processes* bg_list, struct bg_process **current
     }
 }
 
+/*
+* This method removes all background process from thr linked list. 
+* @param bg_list: a linked list of background proccess.
+* @return Nothing.
+*/
+void free_bg_list(struct bg_processes* bg_list) {
+    struct bg_process * current = bg_list->head;
+    struct bg_process * temp;
+    while (current != NULL) {
+        temp = current->next;
+        free(current);
+        current = temp;
+    }
+}
+
 /* Main Functions */
 
 /*
@@ -575,10 +590,8 @@ int main(int argc, char *argv[]) {
         if (input == NULL) {
             printf("\n");
         }
-        /* Before any input processing, finds, removes, and cleans buffers for termianted background processes. */
-        check_bg_processes(&bg_list);
         /* Only proceeses the input if it's non-empty and not NULL. */
-        if (input != NULL && strlen(input) > 0) {
+        if (input != NULL) {
             /* Tokenizes the input by space */
             command_len = read_command(input, &command);
             /* Attempts to execute a built-in or external program if command is non-empty. */
@@ -587,22 +600,30 @@ int main(int argc, char *argv[]) {
                 if (!strncmp(command[0], "exit", strlen(command[0]))) {
                     user_terminated = 1;
                     free_string_array(command, command_len);
-                /* Changes directory and frees command buffer. */
-                } else if (!strncmp(command[0], "cd", strlen(command[0]))) {
+                    free_bg_list(&bg_list);
+                } else {
+                    /* Before any action, finds, removes, and cleans buffers for termianted background processes. */
+                    check_bg_processes(&bg_list);
+                    /* Changes directory and frees command buffer. */
+                    if (!strncmp(command[0], "cd", strlen(command[0]))) {
                     change_directory(command, &prompt);
                     free_string_array(command, command_len);
-                /* Executes an external program in background. */
-                } else if (!strncmp(command[0], "bg", strlen(command[0]))) {
-                    run_background_command(command, command_len, &bg_list);
-                /* Lists running background processes and frees command buffer. */
-                } else if (!strncmp(command[0], "bglist", strlen(command[0]))) {
-                    get_bg_processes(&bg_list);
-                    free_string_array(command, command_len);
-                /* Executes an external program in foreground and frees command buffer. */
-                } else {
-                    run_foreground_command(command);
-                    free_string_array(command, command_len);
+                    /* Executes an external program in background. */
+                    } else if (!strncmp(command[0], "bg", strlen(command[0]))) {
+                        run_background_command(command, command_len, &bg_list);
+                    /* Lists running background processes and frees command buffer. */
+                    } else if (!strncmp(command[0], "bglist", strlen(command[0]))) {
+                        get_bg_processes(&bg_list);
+                        free_string_array(command, command_len);
+                    /* Executes an external program in foreground and frees command buffer. */
+                    } else {
+                        run_foreground_command(command);
+                        free_string_array(command, command_len);
+                    }
                 }
+            } else {
+                /* Handles checking background process when user just presses enter (empty input) */
+                check_bg_processes(&bg_list);
             }
             /* Frees input buffer */
             free(input);
